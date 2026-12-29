@@ -30,6 +30,106 @@ struct
      `parse` and turned into an `Error`. *)
   exception Toml of string
 
+  (* ---- decimal text <-> real -------------------------------------------
+
+     Done exactly, on integers. `Real.fromString` and `Real.fmt` are not
+     reliable across compilers: some versions are off by one unit in the last
+     place on some literals, return half the value for text just below a
+     power of two (2.220446049250313e-16), or raise Overflow on a huge
+     exponent. *)
+
+  (* r * 2^e by exact power-of-two steps. *)
+  fun scale2 (r : real, e) =
+    if e >= 32 then scale2 (r * 4294967296.0, e - 32)
+    else if e >= 1 then scale2 (r * 2.0, e - 1)
+    else if e <= ~32 then scale2 (r / 4294967296.0, e + 32)
+    else if e <= ~1 then scale2 (r / 2.0, e + 1)
+    else r
+
+  fun shiftLeft (n : IntInf.int, k) = IntInf.<< (n, Word.fromInt k)
+
+  (* n/d as an integer, ties to even, for n >= 0 and d > 0. *)
+  fun divNearest (n : IntInf.int, d : IntInf.int) =
+    let val (q, r) = IntInf.quotRem (n, d)
+    in
+      case IntInf.compare (2 * r, d) of
+          LESS    => q
+        | GREATER => q + 1
+        | EQUAL   => q + IntInf.rem (q, 2)
+    end
+
+  (* The real nearest to n/d for n, d > 0, ties to even: take a quotient of at
+     least 55 bits, fold a nonzero remainder into its lowest bit, and round once
+     at the last bit a double can hold (2^-1074 or higher). *)
+  fun ratioToReal (n : IntInf.int, d : IntInf.int) : real =
+    let
+      val k = 55 - (IntInf.log2 n - IntInf.log2 d)
+      val (n, d) = if k >= 0 then (shiftLeft (n, k), d) else (n, shiftLeft (d, ~k))
+      val (q, r) = IntInf.quotRem (n, d)
+      val q = if r = 0 then q else IntInf.orb (q, 1)
+      val last = Int.max (IntInf.log2 q - 52 - k, ~1074)
+      val drop = last + k
+    in
+      if last > 971 then Real.posInf
+      else if drop > 64 then 0.0
+      else scale2 (Real.fromLargeInt (divNearest (q, shiftLeft (1, drop))), last)
+    end
+
+  (* m * 10^e as a fraction. *)
+  fun scale10 (m : IntInf.int, e) : IntInf.int * IntInf.int =
+    if e >= 0 then (m * IntInf.pow (10, e), 1) else (m, IntInf.pow (10, ~e))
+
+  (* The real nearest to `whole.frac * 10^exp` (all digits, `frac` may be
+     empty); too large gives infinity, too small gives 0.0. *)
+  fun decimalToReal (whole, frac, exp : IntInf.int) =
+    let
+      val digits =
+        Substring.string (Substring.dropl (fn c => c = #"0")
+                            (Substring.full (whole ^ frac)))
+      val e = exp - IntInf.fromInt (size frac)
+      (* the value lies in [10^(top-1), 10^top) *)
+      val top = e + IntInf.fromInt (size digits)
+    in
+      if digits = "" orelse top < ~330 then 0.0
+      else if top > 310 then Real.posInf
+      else ratioToReal (scale10 (Option.valOf (IntInf.fromString digits),
+                                 IntInf.toInt e))
+    end
+
+  (* The fewest significant digits (17 always do) that read back to exactly
+     `r`, a positive finite real, and the decimal exponent of the first one. *)
+  fun shortestDigits r =
+    let
+      val {man, exp} = Real.toManExp r
+      (* a whole number, so TO_ZERO is exact; TO_NEAREST is not on every
+         Poly/ML (4503599627370497.0 gives ...498) *)
+      val m = Real.toLargeInt IEEEReal.TO_ZERO (scale2 (man, 53))
+      val e = exp - 53
+      val (n, d) = if e >= 0 then (shiftLeft (m, e), 1) else (m, shiftLeft (1, ~e))
+      (* r >= 10^k ? *)
+      fun atLeast k =
+        let val (p, q) = scale10 (1, k) in n * q >= p * d end
+      fun settle k = if not (atLeast k) then settle (k - 1)
+                     else if atLeast (k + 1) then settle (k + 1)
+                     else k
+      val k = settle ((IntInf.log2 n - IntInf.log2 d) * 30103 div 100000)
+      fun search count =
+        let
+          val (p, q) = scale10 (1, count - 1 - k)
+          val ds = divNearest (n * p, d * q)
+        in
+          if count >= 17
+             orelse Real.== (ratioToReal (scale10 (ds, k - count + 1)), r)
+          then (IntInf.toString ds, count) else search (count + 1)
+        end
+      val (ds, count) = search 1
+      fun strip s = if size s > 1 andalso String.isSuffix "0" s
+                    then strip (String.substring (s, 0, size s - 1)) else s
+    in
+      (* rounding may carry into one more digit: 9.99 -> 10.0 *)
+      (strip ds, k + size ds - count)
+    end
+
   local
     open CharParsec
     infix 1 >>= >>
@@ -225,12 +325,12 @@ struct
           return (implode (d :: ds))))
 
     and fracPart () =
-      char #"." >> (delay digits) >>= (fn ds => return ("." ^ ds))
+      char #"." >> (delay digits)
 
     and expPart () =
       oneOf "eE" >> (delay sign) >>= (fn sg =>
         (delay digits) >>= (fn ds =>
-          return ("e" ^ (if sg = "~" then "~" else "") ^ ds)))
+          return (sg ^ ds)))
 
     (* number := sign digits (frac exp? | exp)? ; frac/exp present => Float. *)
     and number () =
@@ -240,24 +340,21 @@ struct
            then fail "leading zero in number" else return ()) >>
           optional (delay fracPart) >>= (fn fp =>
             optional (delay expPart) >>= (fn ep =>
-              let
-                val fps = Option.getOpt (fp, "")
-                val eps = Option.getOpt (ep, "")
-              in
-                case (fp, ep) of
-                    (NONE, NONE) =>
-                      (* TOML integers are 64-bit; parse via `IntInf` (never
-                         overflows) so a large valid integer is lossless and
-                         identical on MLton (32-bit `int`) and Poly/ML (63-bit)
-                         instead of raising `Overflow`. *)
-                      (case IntInf.fromString (sg ^ ip) of
-                           SOME n => return (Int n)
-                         | NONE => fail "malformed integer")
-                  | _ =>
-                      (case Real.fromString (sg ^ ip ^ fps ^ eps) of
-                           SOME r => return (Float r)
-                         | NONE => fail "malformed float")
-              end))))
+              case (fp, ep) of
+                  (NONE, NONE) =>
+                    (* TOML integers are 64-bit; parse via `IntInf` (never
+                       overflows) so a large valid integer is lossless and
+                       identical on MLton (32-bit `int`) and Poly/ML (63-bit)
+                       instead of raising `Overflow`. *)
+                    (case IntInf.fromString (sg ^ ip) of
+                         SOME n => return (Int n)
+                       | NONE => fail "malformed integer")
+                | _ =>
+                    (case IntInf.fromString (Option.getOpt (ep, "0")) of
+                         SOME e =>
+                           let val r = decimalToReal (ip, Option.getOpt (fp, ""), e)
+                           in return (Float (if sg = "~" then Real.~ r else r)) end
+                       | NONE => fail "malformed float")))))
 
     (* ---- datetime (captured verbatim, not interpreted) ----------------- *)
 
@@ -495,21 +592,7 @@ struct
         (if Real.signBit r then "-0.0" else "0.0")
       else
         let
-          val a = Real.abs r
-          fun readsBack s =
-            (case Real.fromString s of
-                 SOME x => Real.== (x, a)
-               | NONE => false)
-            handle Overflow => false    (* rounded up past the largest real *)
-          fun search n =
-            let val s = Real.fmt (StringCvt.SCI (SOME n)) a
-            in if n >= 16 orelse readsBack s then s else search (n + 1) end
-          (* "d.dddE~x" -> the digits without the point, and the exponent *)
-          val (mant, exp) =
-            case String.fields (fn c => c = #"E") (search 0) of
-                [m, e] => (m, Option.valOf (Int.fromString e))
-              | _ => raise Fail "Real.fmt: unexpected SCI format"
-          val digits = String.translate (fn #"." => "" | c => str c) mant
+          val (digits, exp) = shortestDigits (Real.abs r)
           val n = size digits
           fun zeros k = StringCvt.padLeft #"0" k ""
           fun orZero "" = "0"

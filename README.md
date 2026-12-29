@@ -195,7 +195,7 @@ no network.
 
 ## Tests
 
-109 deterministic checks across scalars, comments/blank lines, dotted keys and
+112 deterministic checks across scalars, comments/blank lines, dotted keys and
 `[table]`/`[a.b]` nesting, arrays and `[[array of tables]]`, inline tables,
 string escapes and literal strings, duplicate-key rejection, verbatim
 date-time capture, a realistic multi-section fixture, and the `toString`

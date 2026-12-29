@@ -419,6 +419,50 @@ struct
                    2.2250738585072014e~308, 1.0e~310, 4503599627370497.5,
                    9007199254740993.0 ])
 
+      val () = section "floats are read and written exactly"
+
+      (* A float as its integer significand and binary exponent, so that a
+         compiler misreading a literal cannot hide an error. The significand is
+         a whole number: TO_ZERO is exact. *)
+      fun bits text =
+        case parse ("f = " ^ text) of
+            Ok (Table [("f", Float r)]) =>
+              if not (Real.isFinite r) then (if r < 0.0 then "-inf" else "inf")
+              else
+                let
+                  val {man, exp} = Real.toManExp r
+                  val m = Real.fromManExp {man = man, exp = 53}
+                in
+                  IntInf.toString (Real.toLargeInt IEEEReal.TO_ZERO m)
+                  ^ "p" ^ Int.toString (exp - 53)
+                end
+          | _ => "?"
+      (* expected values computed with python3's float *)
+      val () = checkStringList "nearest real, ties to even"
+        (["4503599627370496p~104", "4503599627370496p~104",
+          "6709575314847249p~50", "8922223541537997p~30",
+          "5635129033747333p~49", "~9007199254740991p541",
+          "4503599627370496p~959", "4503599627370496p55",
+          "9007199254740991p971", "inf", "-inf", "9007199254740990p~1075",
+          "4503599627370496p~1126", "4503599627370496p~1126",
+          "4503599627370496p1", "4503599627370498p0", "4503599627370497p4"],
+         List.map bits
+           ["2.220446049250313e-16", "2.2204460492503131e-16", "5.9593",
+            "8309468.2", "1_0.0_1", "-6.483618076376551e+178",
+            "9.242595204427927e-274", "1.62259276829213363e+32",
+            "1.7976931348623158e308", "1.7976931348623159e308",
+            "-1e99999999999999999999", "2.2250738585072011e-308", "5e-324",
+            "2.4703282292062328e-324", "9007199254740993.0",
+            "4503599627370497.5", "72057594037927945.0"])
+      val () = checkString "tiny exponent is zero" ("0p", String.substring (bits "1e-99999999999999999999", 0, 2))
+      val () = checkStringList "text read and written back unchanged"
+        ([], List.filter (fn t => toString (parseOk ("f = " ^ t)) <> "f = " ^ t ^ "\n")
+               ["2.220446049250313e-16", "5.9593", "-6.483618076376551e178",
+                "4503599627370497.0", "9007199254740991.0",
+                "9.242595204427927e-274", "1.7976931348623157e308",
+                "2.2250738585072014e-308", "5.0e-324", "1.0e23", "-1.0e-6",
+                "0.30000000000000004", "9.5", "-0.0"])
+
       val () = section "serializer: datetimes and DEL cannot break the syntax"
 
       fun reads v = parseOk (toString (Table [("d", v)]))
