@@ -34,11 +34,11 @@ val encode   : value -> string   (* synonym for toString *)
 
 `parse` returns `Ok (Table ...)` on success — the root table, with top-level
 keys in source order — or `Err msg` with a one-line message on a syntax error
-or a semantic error such as a duplicate key.
+or a semantic error such as a duplicate key or a table defined twice.
 
 `toString` (and its synonym `encode`) is the inverse: it renders a `value` back
 to TOML text. Output is **deterministic** — keys are sorted ascending and reals
-use a forced-decimal formatter — so the same tree always serializes to the same
+are written with the fewest digits that read back to the same value — so the same tree always serializes to the same
 bytes on both MLton and Poly/ML. For everything the parser accepts,
 `parse (toString v)` round-trips back to a value equal to `v`.
 
@@ -85,7 +85,9 @@ Non-table pairs are emitted first as `key = value` lines (keys sorted
 ascending), then each nested table as a `[dotted.header]` section. Strings are
 basic strings with `"`, `\`, and control characters escaped; integers and
 floats print negatives with a leading `-` (never SML's `~`), and floats always
-carry a decimal point. Arrays — including arrays of tables — are rendered inline
+carry a decimal point (with an exponent below `1e-5` and from `1e16` up, as in
+`1.0e300`). A `Datetime` whose text is not a date-time lexeme is emitted as a
+quoted string. Arrays — including arrays of tables — are rendered inline
 (`[1, 2]`, `[{ name = "a" }]`), which the parser reads back to the identical
 tree. Bare keys are emitted unquoted; keys that are empty or contain anything
 outside `[A-Za-z0-9_-]` are quoted.
@@ -113,7 +115,10 @@ outside `[A-Za-z0-9_-]` are quoted.
 - **Comments & whitespace:** `#` line comments, blank lines, and arbitrary
   inter-token spaces/tabs are ignored.
 - **Duplicate keys** within the same table (including inside inline tables and
-  via dotted keys) are rejected with `Err "duplicate key: ..."`.
+  via dotted keys) are rejected with `Err "duplicate key: ..."`. So are a second
+  `[header]` for the same table, a header for a table that dotted keys already
+  defined, a dotted key into a table that has its own header, and any header or
+  dotted key that reaches into an inline table or an array written as a value.
 
 ## Deliberately omitted
 
@@ -121,7 +126,8 @@ These are recognized-but-not-interpreted or unsupported, never silently wrong:
 
 - **Date-times are not interpreted.** An offset/local date-time, local date,
   or local time is captured *verbatim* as `Datetime` holding the raw lexeme
-  (e.g. `Datetime "1979-05-27T07:32:00Z"`). Parsing it into structured fields
+  (e.g. `Datetime "1979-05-27T07:32:00Z"`). The digit-and-separator shape is
+  checked but the numbers are not (month 13 is accepted). Parsing it into structured fields
   is out of scope.
 - **Multi-line strings** (`"""..."""` and `'''...'''`) are not supported.
 - **Special float values** `inf`/`nan` and hex/octal/binary integer literals
@@ -189,7 +195,7 @@ no network.
 
 ## Tests
 
-66 deterministic checks across scalars, comments/blank lines, dotted keys and
+109 deterministic checks across scalars, comments/blank lines, dotted keys and
 `[table]`/`[a.b]` nesting, arrays and `[[array of tables]]`, inline tables,
 string escapes and literal strings, duplicate-key rejection, verbatim
 date-time capture, a realistic multi-section fixture, and the `toString`
