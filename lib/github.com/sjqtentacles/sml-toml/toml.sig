@@ -39,7 +39,7 @@ sig
   (* Parse a whole TOML document. On success the result is the root `Table`
      (a list of top-level key/value pairs in source order). On failure the
      `Err` carries a one-line, human-readable message (parse error location or
-     a semantic error such as a duplicate key). *)
+     a semantic error such as a duplicate key or a table defined twice). *)
   val parse : string -> (value, string) result
 
   (* Serialize a `value` back to TOML text — the inverse of `parse` over the
@@ -50,8 +50,12 @@ sig
        - non-table pairs come first as `key = value` lines, then nested tables
          as `[dotted.header]` sections;
        - strings are basic strings with `"`, `\`, and control chars escaped;
+       - a `Datetime` whose text is not a TOML date-time lexeme is emitted as a
+         quoted string, so it can never produce other syntax;
        - integers and floats use a leading "-" (never SML's "~") for
-         negatives, and floats always carry a decimal point;
+         negatives, and floats always carry a decimal point; a float is
+         written with the fewest digits that read back to the same real, with
+         an exponent when it is below 1e-5 or at least 1e16;
        - arrays (including arrays of tables) are rendered inline, e.g.
          `[1, 2]` and `[{ name = "a" }]`.
 

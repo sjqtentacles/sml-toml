@@ -80,6 +80,9 @@ sig
   val eof     : unit parser                     (* succeed only at end of input *)
 
   (* ---- combinators ---------------------------------------------------- *)
+  (* The repeating combinators always terminate: an iteration that succeeds
+     without consuming any input ends the repetition and its value is dropped
+     (for `manyTill`, which must reach its end parser, it is a failure). *)
 
   val many     : 'a parser -> 'a list parser    (* zero or more                *)
   val many1    : 'a parser -> 'a list parser    (* one or more                 *)

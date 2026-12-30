@@ -30,6 +30,106 @@ struct
      `parse` and turned into an `Error`. *)
   exception Toml of string
 
+  (* ---- decimal text <-> real -------------------------------------------
+
+     Done exactly, on integers. `Real.fromString` and `Real.fmt` are not
+     reliable across compilers: some versions are off by one unit in the last
+     place on some literals, return half the value for text just below a
+     power of two (2.220446049250313e-16), or raise Overflow on a huge
+     exponent. *)
+
+  (* r * 2^e by exact power-of-two steps. *)
+  fun scale2 (r : real, e) =
+    if e >= 32 then scale2 (r * 4294967296.0, e - 32)
+    else if e >= 1 then scale2 (r * 2.0, e - 1)
+    else if e <= ~32 then scale2 (r / 4294967296.0, e + 32)
+    else if e <= ~1 then scale2 (r / 2.0, e + 1)
+    else r
+
+  fun shiftLeft (n : IntInf.int, k) = IntInf.<< (n, Word.fromInt k)
+
+  (* n/d as an integer, ties to even, for n >= 0 and d > 0. *)
+  fun divNearest (n : IntInf.int, d : IntInf.int) =
+    let val (q, r) = IntInf.quotRem (n, d)
+    in
+      case IntInf.compare (2 * r, d) of
+          LESS    => q
+        | GREATER => q + 1
+        | EQUAL   => q + IntInf.rem (q, 2)
+    end
+
+  (* The real nearest to n/d for n, d > 0, ties to even: take a quotient of at
+     least 55 bits, fold a nonzero remainder into its lowest bit, and round once
+     at the last bit a double can hold (2^-1074 or higher). *)
+  fun ratioToReal (n : IntInf.int, d : IntInf.int) : real =
+    let
+      val k = 55 - (IntInf.log2 n - IntInf.log2 d)
+      val (n, d) = if k >= 0 then (shiftLeft (n, k), d) else (n, shiftLeft (d, ~k))
+      val (q, r) = IntInf.quotRem (n, d)
+      val q = if r = 0 then q else IntInf.orb (q, 1)
+      val last = Int.max (IntInf.log2 q - 52 - k, ~1074)
+      val drop = last + k
+    in
+      if last > 971 then Real.posInf
+      else if drop > 64 then 0.0
+      else scale2 (Real.fromLargeInt (divNearest (q, shiftLeft (1, drop))), last)
+    end
+
+  (* m * 10^e as a fraction. *)
+  fun scale10 (m : IntInf.int, e) : IntInf.int * IntInf.int =
+    if e >= 0 then (m * IntInf.pow (10, e), 1) else (m, IntInf.pow (10, ~e))
+
+  (* The real nearest to `whole.frac * 10^exp` (all digits, `frac` may be
+     empty); too large gives infinity, too small gives 0.0. *)
+  fun decimalToReal (whole, frac, exp : IntInf.int) =
+    let
+      val digits =
+        Substring.string (Substring.dropl (fn c => c = #"0")
+                            (Substring.full (whole ^ frac)))
+      val e = exp - IntInf.fromInt (size frac)
+      (* the value lies in [10^(top-1), 10^top) *)
+      val top = e + IntInf.fromInt (size digits)
+    in
+      if digits = "" orelse top < ~330 then 0.0
+      else if top > 310 then Real.posInf
+      else ratioToReal (scale10 (Option.valOf (IntInf.fromString digits),
+                                 IntInf.toInt e))
+    end
+
+  (* The fewest significant digits (17 always do) that read back to exactly
+     `r`, a positive finite real, and the decimal exponent of the first one. *)
+  fun shortestDigits r =
+    let
+      val {man, exp} = Real.toManExp r
+      (* a whole number, so TO_ZERO is exact; TO_NEAREST is not on every
+         Poly/ML (4503599627370497.0 gives ...498) *)
+      val m = Real.toLargeInt IEEEReal.TO_ZERO (scale2 (man, 53))
+      val e = exp - 53
+      val (n, d) = if e >= 0 then (shiftLeft (m, e), 1) else (m, shiftLeft (1, ~e))
+      (* r >= 10^k ? *)
+      fun atLeast k =
+        let val (p, q) = scale10 (1, k) in n * q >= p * d end
+      fun settle k = if not (atLeast k) then settle (k - 1)
+                     else if atLeast (k + 1) then settle (k + 1)
+                     else k
+      val k = settle ((IntInf.log2 n - IntInf.log2 d) * 30103 div 100000)
+      fun search count =
+        let
+          val (p, q) = scale10 (1, count - 1 - k)
+          val ds = divNearest (n * p, d * q)
+        in
+          if count >= 17
+             orelse Real.== (ratioToReal (scale10 (ds, k - count + 1)), r)
+          then (IntInf.toString ds, count) else search (count + 1)
+        end
+      val (ds, count) = search 1
+      fun strip s = if size s > 1 andalso String.isSuffix "0" s
+                    then strip (String.substring (s, 0, size s - 1)) else s
+    in
+      (* rounding may carry into one more digit: 9.99 -> 10.0 *)
+      (strip ds, k + size ds - count)
+    end
+
   local
     open CharParsec
     infix 1 >>= >>
@@ -38,31 +138,60 @@ struct
     infixr 1 <|>
     infix 0 <?>
 
-    (* ---- table assembly helpers (pure; no parsing) --------------------- *)
+    (* ---- table assembly (pure; no parsing) ----------------------------- *)
 
-    (* Insert (path, v) into an association list `tbl`, creating intermediate
-       tables for dotted paths. Rejects redefining an existing leaf or
-       shadowing a non-table with a dotted path. Order is preserved. *)
+    (* While a table is being assembled each node records how it came to
+       exist, because that decides whether a later line may still add to it.
+       `toValue` drops the tags at the end. *)
+    datatype origin =
+        Implicit                (* only named as a prefix of a header: [a.b] makes a *)
+      | Header                  (* defined by its own header, or a [[...]] element   *)
+      | Dotted                  (* created or extended by a dotted key               *)
+
+    datatype node =
+        Closed of value                             (* written as a value: final *)
+      | Tbl    of origin * (string * node) list
+      | ArrTbl of (string * node) list list         (* elements, latest first    *)
+
+    fun toValue (Closed v)     = v
+      | toValue (Tbl (_, kvs)) = tableValue kvs
+      | toValue (ArrTbl ts)    = Array (List.rev (List.map tableValue ts))
+    and tableValue kvs = Table (List.map (fn (k, n) => (k, toValue n)) kvs)
+
+    (* Replace the node at `k` by `f (SOME node)`, or append `f NONE` when `k`
+       is absent. Order is preserved. *)
+    fun update (tbl, k, f) =
+      let
+        fun go [] = [(k, f NONE)]
+          | go ((k', n) :: rest) =
+              if k' = k then (k', f (SOME n)) :: rest else (k', n) :: go rest
+      in
+        go tbl
+      end
+
+    fun notATable (k, Table _) =
+          raise Toml ("inline table cannot be extended: " ^ k)
+      | notATable (k, _) = raise Toml ("key is not a table: " ^ k)
+
+    (* Insert (path, v) into `tbl`, creating intermediate tables for dotted
+       paths. Rejects redefining an existing leaf, shadowing a non-table with a
+       dotted path, and reaching into a table that has its own header. *)
     fun insertPath (_, [], _) = raise Toml "empty key"
       | insertPath (tbl, [k], v) =
-          if List.exists (fn (k', _) => k' = k) tbl
-          then raise Toml ("duplicate key: " ^ k)
-          else tbl @ [(k, v)]
+          update (tbl, k, fn NONE => Closed v
+                           | SOME _ => raise Toml ("duplicate key: " ^ k))
       | insertPath (tbl, k :: ks, v) =
-          let
-            fun go [] = [(k, Table (insertPath ([], ks, v)))]
-              | go ((k', sub) :: rest) =
-                  if k' = k then
-                    case sub of
-                        Table t => (k', Table (insertPath (t, ks, v))) :: rest
-                      | _ => raise Toml ("key is not a table: " ^ k)
-                  else (k', sub) :: go rest
-          in
-            go tbl
-          end
+          update (tbl, k,
+            fn NONE => Tbl (Dotted, insertPath ([], ks, v))
+             | SOME (Tbl (Header, _)) =>
+                 raise Toml ("table is already defined: " ^ k)
+             | SOME (Tbl (_, t)) => Tbl (Dotted, insertPath (t, ks, v))
+             | SOME (ArrTbl _) => raise Toml ("key is not a table: " ^ k)
+             | SOME (Closed c) => notATable (k, c))
 
     fun foldPairs ps =
-      List.foldl (fn ((path, v), acc) => insertPath (acc, path, v)) [] ps
+      tableValue
+        (List.foldl (fn ((path, v), acc) => insertPath (acc, path, v)) [] ps)
 
     (* ---- whitespace & comments ---------------------------------------- *)
 
@@ -135,9 +264,20 @@ struct
                   chr (0x80 + ((code div 0x40) mod 0x40)),
                   chr (0x80 + (code mod 0x40)) ]
 
+    (* TOML allows only Unicode scalar values: no surrogates, nothing above
+       10FFFF. The fold stops growing past that limit, so eight digits cannot
+       overflow a 32-bit int. *)
     and uEscape n =
       count n (delay hexDigit) >>= (fn hs =>
-        return (utf8 (List.foldl (fn (c, acc) => acc * 16 + hexVal c) 0 hs)))
+        let
+          val code =
+            List.foldl (fn (c, acc) => if acc > 0x10FFFF then acc
+                                       else acc * 16 + hexVal c) 0 hs
+        in
+          if code > 0x10FFFF orelse (code >= 0xD800 andalso code <= 0xDFFF)
+          then fail "escape is not a Unicode scalar value"
+          else return (utf8 code)
+        end)
 
     and basicEscape () =
       char #"\\" >>
@@ -185,51 +325,72 @@ struct
           return (implode (d :: ds))))
 
     and fracPart () =
-      char #"." >> (delay digits) >>= (fn ds => return ("." ^ ds))
+      char #"." >> (delay digits)
 
     and expPart () =
       oneOf "eE" >> (delay sign) >>= (fn sg =>
         (delay digits) >>= (fn ds =>
-          return ("e" ^ (if sg = "~" then "~" else "") ^ ds)))
+          return (sg ^ ds)))
 
     (* number := sign digits (frac exp? | exp)? ; frac/exp present => Float. *)
     and number () =
       (delay sign) >>= (fn sg =>
         (delay digits) >>= (fn ip =>
+          (if size ip > 1 andalso String.sub (ip, 0) = #"0"
+           then fail "leading zero in number" else return ()) >>
           optional (delay fracPart) >>= (fn fp =>
             optional (delay expPart) >>= (fn ep =>
-              let
-                val fps = Option.getOpt (fp, "")
-                val eps = Option.getOpt (ep, "")
-              in
-                case (fp, ep) of
-                    (NONE, NONE) =>
-                      (* TOML integers are 64-bit; parse via `IntInf` (never
-                         overflows) so a large valid integer is lossless and
-                         identical on MLton (32-bit `int`) and Poly/ML (63-bit)
-                         instead of raising `Overflow`. *)
-                      (case IntInf.fromString (sg ^ ip) of
-                           SOME n => return (Int n)
-                         | NONE => fail "malformed integer")
-                  | _ =>
-                      (case Real.fromString (sg ^ ip ^ fps ^ eps) of
-                           SOME r => return (Float r)
-                         | NONE => fail "malformed float")
-              end))))
+              case (fp, ep) of
+                  (NONE, NONE) =>
+                    (* TOML integers are 64-bit; parse via `IntInf` (never
+                       overflows) so a large valid integer is lossless and
+                       identical on MLton (32-bit `int`) and Poly/ML (63-bit)
+                       instead of raising `Overflow`. *)
+                    (case IntInf.fromString (sg ^ ip) of
+                         SOME n => return (Int n)
+                       | NONE => fail "malformed integer")
+                | _ =>
+                    (case IntInf.fromString (Option.getOpt (ep, "0")) of
+                         SOME e =>
+                           let val r = decimalToReal (ip, Option.getOpt (fp, ""), e)
+                           in return (Float (if sg = "~" then Real.~ r else r)) end
+                       | NONE => fail "malformed float")))))
 
     (* ---- datetime (captured verbatim, not interpreted) ----------------- *)
 
-    (* A pragmatic date-time recognizer: starts with 4 digits, a dash, then a
-       run of date/time characters. We capture the lexeme as-is. This is tried
-       before plain numbers in `scalar`. *)
+    (* The RFC 3339 shapes TOML uses: date-time with or without an offset,
+       date, and time. Only the shape is checked (month 13 passes), and the
+       lexeme is captured as-is. A space separates date and time only when a
+       time follows it. This is tried before plain numbers in `valueExpr`. *)
+    and digitsN n = count n digit >>= (fn ds => return (implode ds))
+
+    and timeLexeme () =
+      digitsN 2 >>= (fn h => char #":" >> digitsN 2 >>= (fn m =>
+      char #":" >> digitsN 2 >>= (fn s =>
+      option "" (char #"." >> many1 digit >>= (fn f => return ("." ^ implode f)))
+        >>= (fn f => return (h ^ ":" ^ m ^ ":" ^ s ^ f)))))
+
+    and offsetLexeme () =
+      (oneOf "Zz" >>= (fn c => return (str c)))
+      <|> (oneOf "+-" >>= (fn c => digitsN 2 >>= (fn h =>
+           char #":" >> digitsN 2 >>= (fn m =>
+             return (str c ^ h ^ ":" ^ m)))))
+
+    and dateLexeme () =
+      digitsN 4 >>= (fn y => char #"-" >> digitsN 2 >>= (fn m =>
+      char #"-" >> digitsN 2 >>= (fn d => return (y ^ "-" ^ m ^ "-" ^ d))))
+
+    and datetimeLexeme () =
+      (try (delay dateLexeme) >>= (fn d =>
+         option "" (try (oneOf "Tt " >>= (fn sep =>
+                         delay timeLexeme >>= (fn t =>
+                         option "" (delay offsetLexeme) >>= (fn z =>
+                           return (str sep ^ t ^ z))))))
+           >>= (fn rest => return (d ^ rest))))
+      <|> try (delay timeLexeme)
+
     and datetime () =
-      try (count 4 digit >>= (fn y =>
-           char #"-" >>
-           many1 (sat (fn c => Char.isDigit c orelse c = #"-" orelse c = #":"
-                               orelse c = #"T" orelse c = #"t" orelse c = #" "
-                               orelse c = #"." orelse c = #"+" orelse c = #"Z"
-                               orelse c = #"z")) >>= (fn rest =>
-             return (Datetime (implode y ^ "-" ^ implode rest)))))
+      delay datetimeLexeme >>= (fn s => return (Datetime s))
 
     (* ---- values -------------------------------------------------------- *)
 
@@ -254,11 +415,11 @@ struct
       blanks >> char #"}" >>
         (* Inline tables are built by the same nesting logic as a document, so
            dotted keys inside `{ a.b = 1 }` produce nested tables. *)
-        return (Table (foldPairs ps)))
+        return (foldPairs ps))
 
     and inlinePair () =
       blanks >> (delay dottedKey) >>= (fn path =>
-        lex (char #"=") >> (delay valueExpr) >>= (fn v =>
+        lex (char #"=") >> (delay valueExpr <* blanks) >>= (fn v =>
           return (path, v)))
 
     (* A bare value (no surrounding whitespace handling beyond what each form
@@ -306,151 +467,51 @@ struct
        table at the path; array-of-tables headers append a fresh table to an
        array at the path and make it current. *)
 
-    (* Navigate to / create the table at `path`, returning a zipper-free
-       updater. We model the root as `value` and rebuild on the way out. *)
-    fun getField (tbl, k) =
-      List.find (fn (k', _) => k' = k) tbl
+    (* Follow a header path from `tbl` and update its last key with `f`. The
+       keys before it may name tables of any origin (created as `Implicit` when
+       absent) or an array of tables, whose LAST element is entered. *)
+    fun atHeader (_, [], _) = raise Toml "empty header"
+      | atHeader (tbl, [k], f) = update (tbl, k, f)
+      | atHeader (tbl, k :: ks, f) =
+          update (tbl, k,
+            fn NONE => Tbl (Implicit, atHeader ([], ks, f))
+             | SOME (Tbl (origin, t)) => Tbl (origin, atHeader (t, ks, f))
+             | SOME (ArrTbl (last :: front)) =>
+                 ArrTbl (atHeader (last, ks, f) :: front)
+             | SOME (ArrTbl []) => raise Toml ("key is not a table: " ^ k)
+             | SOME (Closed c) => notATable (k, c))
 
-    (* Ensure a Std table exists at `path` within `root`, erroring on
-       duplicate explicit definition. Returns the new root. We track which
-       paths were explicitly created to detect duplicate [a] [a]. *)
+    (* [path]: a table may have one header, and that header may come after the
+       headers of its sub-tables but not after a dotted key has defined it. *)
     fun defineStd (root, path) =
-      let
-        fun go (tbl, [k]) =
-              (case getField (tbl, k) of
-                   NONE => tbl @ [(k, Table [])]
-                 | SOME (_, Table _) => tbl  (* already there (e.g. via dotted) *)
-                 | SOME _ => raise Toml ("key is not a table: " ^ k))
-          | go (tbl, k :: ks) =
-              (case getField (tbl, k) of
-                   NONE => tbl @ [(k, Table (go ([], ks)))]
-                 | SOME (_, Table t) =>
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', Table (go (t, ks))) else (k', sub)) tbl
-                 | SOME (_, Array _) =>
-                     (* descend into the LAST element of an array-of-tables *)
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', descendArray (sub, ks)) else (k', sub)) tbl
-                 | SOME _ => raise Toml ("key is not a table: " ^ k))
-          | go (_, []) = raise Toml "empty header"
+      let val k = List.last path
       in
-        case root of
-            Table t => Table (go (t, path))
-          | _ => raise Toml "root is not a table"
+        atHeader (root, path,
+          fn NONE => Tbl (Header, [])
+           | SOME (Tbl (Implicit, t)) => Tbl (Header, t)
+           | SOME (Tbl _) => raise Toml ("table is already defined: " ^ k)
+           | SOME (ArrTbl _) => raise Toml ("key is not a table: " ^ k)
+           | SOME (Closed c) => notATable (k, c))
       end
 
-    and descendArray (Array xs, ks) =
-          (case List.rev xs of
-               (Table last) :: front =>
-                 Array (List.rev ((Table (defineStdRaw (last, ks))) :: front))
-             | _ => raise Toml "array of tables: last element not a table")
-      | descendArray _ = raise Toml "expected array of tables"
-
-    and defineStdRaw (tbl, [k]) =
-          (case getField (tbl, k) of
-               NONE => tbl @ [(k, Table [])]
-             | SOME (_, Table _) => tbl
-             | SOME _ => raise Toml ("key is not a table: " ^ k))
-      | defineStdRaw (tbl, k :: ks) =
-          (case getField (tbl, k) of
-               NONE => tbl @ [(k, Table (defineStdRaw ([], ks)))]
-             | SOME (_, Table t) =>
-                 List.map (fn (k', sub) =>
-                             if k' = k then (k', Table (defineStdRaw (t, ks))) else (k', sub)) tbl
-             | SOME (_, Array _) =>
-                 List.map (fn (k', sub) =>
-                             if k' = k then (k', descendArray (sub, ks)) else (k', sub)) tbl
-             | SOME _ => raise Toml ("key is not a table: " ^ k))
-      | defineStdRaw (_, []) = raise Toml "empty header"
-
-    (* Append a fresh empty table to the array-of-tables at `path`, creating
-       the array if needed. Returns the new root. *)
+    (* [[path]]: append a fresh table to the array of tables, creating it if
+       needed. An array written as a value cannot be appended to. *)
     fun appendArrTab (root, path) =
-      let
-        fun go (tbl, [k]) =
-              (case getField (tbl, k) of
-                   NONE => tbl @ [(k, Array [Table []])]
-                 | SOME (_, Array xs) =>
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', Array (xs @ [Table []])) else (k', sub)) tbl
-                 | SOME _ => raise Toml ("key is not an array of tables: " ^ k))
-          | go (tbl, k :: ks) =
-              (case getField (tbl, k) of
-                   NONE => tbl @ [(k, Table (go ([], ks)))]
-                 | SOME (_, Table t) =>
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', Table (go (t, ks))) else (k', sub)) tbl
-                 | SOME (_, Array _) =>
-                     (* descend into last element of an outer array-of-tables *)
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', descendArrayAppend (sub, ks)) else (k', sub)) tbl
-                 | SOME _ => raise Toml ("key is not a table: " ^ k))
-          | go (_, []) = raise Toml "empty header"
-      in
-        case root of
-            Table t => Table (go (t, path))
-          | _ => raise Toml "root is not a table"
-      end
+      atHeader (root, path,
+        fn NONE => ArrTbl [[]]
+         | SOME (ArrTbl ts) => ArrTbl ([] :: ts)
+         | SOME _ => raise Toml ("key is not an array of tables: "
+                                 ^ List.last path))
 
-    and descendArrayAppend (Array xs, ks) =
-          (case List.rev xs of
-               (Table last) :: front =>
-                 Array (List.rev ((appendArrTabRaw (last, ks)) :: front))
-             | _ => raise Toml "array of tables: last element not a table")
-      | descendArrayAppend _ = raise Toml "expected array of tables"
-
-    and appendArrTabRaw (tbl, [k]) =
-          (case getField (tbl, k) of
-               NONE => Table (tbl @ [(k, Array [Table []])])
-             | SOME (_, Array xs) =>
-                 Table (List.map (fn (k', sub) =>
-                          if k' = k then (k', Array (xs @ [Table []])) else (k', sub)) tbl)
-             | SOME _ => raise Toml ("key is not an array of tables: " ^ k))
-      | appendArrTabRaw (tbl, k :: ks) =
-          (case getField (tbl, k) of
-               NONE => Table (tbl @ [(k, appendArrTabRaw ([], ks))])
-             | SOME (_, Table t) =>
-                 Table (List.map (fn (k', sub) =>
-                          if k' = k then (k', appendArrTabRaw (t, ks)) else (k', sub)) tbl)
-             | SOME _ => raise Toml ("key is not a table: " ^ k))
-      | appendArrTabRaw (_, []) = raise Toml "empty header"
-
-    (* Insert a key/value `Pair` at `ctx ++ path` within `root`. *)
-    fun insertAt (root, ctx, path, v) =
-      let
-        fun atTable (tbl, []) = insertPath (tbl, path, v)
-          | atTable (tbl, k :: ks) =
-              (case getField (tbl, k) of
-                   SOME (_, Table t) =>
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', Table (atTable (t, ks))) else (k', sub)) tbl
-                 | SOME (_, Array _) =>
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', insertIntoLastArray (sub, ks)) else (k', sub)) tbl
-                 | SOME _ => raise Toml ("key is not a table: " ^ k)
-                 | NONE => raise Toml ("no such table: " ^ k))
-        and insertIntoLastArray (Array xs, ks) =
-              (case List.rev xs of
-                   (Table last) :: front =>
-                     Array (List.rev (Table (atTable' (last, ks)) :: front))
-                 | _ => raise Toml "array of tables: last element not a table")
-          | insertIntoLastArray _ = raise Toml "expected array of tables"
-        and atTable' (tbl, []) = insertPath (tbl, path, v)
-          | atTable' (tbl, k :: ks) =
-              (case getField (tbl, k) of
-                   SOME (_, Table t) =>
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', Table (atTable' (t, ks))) else (k', sub)) tbl
-                 | SOME (_, Array _) =>
-                     List.map (fn (k', sub) =>
-                                 if k' = k then (k', insertIntoLastArray (sub, ks)) else (k', sub)) tbl
-                 | SOME _ => raise Toml ("key is not a table: " ^ k)
-                 | NONE => raise Toml ("no such table: " ^ k))
-      in
-        case root of
-            Table t => Table (atTable (t, ctx))
-          | _ => raise Toml "root is not a table"
-      end
+    (* Insert a key/value `Pair` at `ctx ++ path` within `root`. `ctx` was
+       created by the header that set it, so every step of it exists. *)
+    fun insertAt (tbl, [], path, v) = insertPath (tbl, path, v)
+      | insertAt (tbl, k :: ks, path, v) =
+          update (tbl, k,
+            fn SOME (Tbl (origin, t)) => Tbl (origin, insertAt (t, ks, path, v))
+             | SOME (ArrTbl (last :: front)) =>
+                 ArrTbl (insertAt (last, ks, path, v) :: front)
+             | _ => raise Toml ("no such table: " ^ k))
 
     fun build ds =
       let
@@ -458,9 +519,9 @@ struct
           | step (ArrTab path, (root, _)) = (appendArrTab (root, path), path)
           | step (Pair (path, v), (root, ctx)) =
               (insertAt (root, ctx, path, v), ctx)
-        val (root, _) = List.foldl step (Table [], []) ds
+        val (root, _) = List.foldl step ([], []) ds
       in
-        root
+        tableValue root
       end
   in
     fun parse input =
@@ -468,6 +529,12 @@ struct
            CharParsec.Err e => resErr (errorToString e)
          | CharParsec.Ok ds => resOk (build ds))
       handle Toml msg => resErr msg
+
+    (* Is the whole of `s` one date-time lexeme? (For the serializer.) *)
+    fun isDatetime s =
+      case runParser (delay datetimeLexeme <* eof) s of
+          CharParsec.Ok _ => true
+        | CharParsec.Err _ => false
   end
 
   (* ---- serialization (additive; the inverse of `parse`) ------------------
@@ -478,9 +545,9 @@ struct
      separated by a single blank line. Arrays — including arrays whose elements
      are tables — are rendered inline (`[1, 2]`, `[{ name = "a" }]`); the
      parser reads those back to the same AST, so round-trips hold without
-     needing `[[array-of-tables]]` headers. Floats use a forced-decimal
-     formatter that always shows a decimal point and a leading "-" (never
-     SML's "~"), so both compilers emit byte-identical text. *)
+     needing `[[array-of-tables]]` headers. Floats use the fewest digits that
+     read back to the same real, always with a decimal point and a leading "-"
+     (never SML's "~"), so both compilers emit byte-identical text. *)
   local
     fun isBare k =
       size k > 0 andalso
@@ -501,7 +568,7 @@ struct
         | #"\r" => "\\r"
         | #"\b" => "\\b"
         | #"\f" => "\\f"
-        | _ => if Char.ord c < 0x20 then "\\u" ^ hex4 (Char.ord c)
+        | _ => if Char.ord c < 0x20 orelse Char.ord c = 0x7F then "\\u" ^ hex4 (Char.ord c)
                else String.str c
 
     fun quoted s = "\"" ^ String.concat (List.map escChar (explode s)) ^ "\""
@@ -515,23 +582,32 @@ struct
       let val s = IntInf.toString n
       in if String.isPrefix "~" s then "-" ^ String.extract (s, 1, NONE) else s end
 
-    (* Forced-decimal real: always a '.', '-' not '~', trailing fractional
-       zeros trimmed to a single digit; inf/nan handled explicitly. *)
+    (* The shortest digits that read back to exactly `r` (17 always do), laid
+       out as a plain decimal for exponents -5 to 15 and as `d.ddde[-]x`
+       otherwise. Always a '.', and '-' not '~'; inf/nan handled explicitly. *)
     fun realStr r =
       if not (Real.isFinite r) then
         (if Real.isNan r then "nan" else if r < 0.0 then "-inf" else "inf")
+      else if Real.== (r, 0.0) then
+        (if Real.signBit r then "-0.0" else "0.0")
       else
         let
-          val s0 = Real.fmt (StringCvt.FIX (SOME 6)) r
-          val s1 = if String.isPrefix "~" s0
-                   then "-" ^ String.extract (s0, 1, NONE) else s0
-          fun dropZeros (#"0" :: rest) = dropZeros rest
-            | dropZeros (#"." :: rest) = #"0" :: #"." :: rest
-            | dropZeros cs = cs
+          val (digits, exp) = shortestDigits (Real.abs r)
+          val n = size digits
+          fun zeros k = StringCvt.padLeft #"0" k ""
+          fun orZero "" = "0"
+            | orZero s = s
+          val body =
+            if exp > 15 orelse exp < ~5 then
+              String.substring (digits, 0, 1) ^ "."
+              ^ orZero (String.extract (digits, 1, NONE))
+              ^ "e" ^ (if exp < 0 then "-" else "") ^ Int.toString (Int.abs exp)
+            else if exp < 0 then "0." ^ zeros (~exp - 1) ^ digits
+            else if n <= exp + 1 then digits ^ zeros (exp + 1 - n) ^ ".0"
+            else String.substring (digits, 0, exp + 1) ^ "."
+                 ^ String.extract (digits, exp + 1, NONE)
         in
-          if List.exists (fn c => c = #".") (explode s1)
-          then implode (List.rev (dropZeros (List.rev (explode s1))))
-          else s1
+          (if r < 0.0 then "-" else "") ^ body
         end
 
     (* Stable ascending sort by key (small inputs; insertion sort). *)
@@ -552,7 +628,7 @@ struct
       | inline (Int n)      = intStr n
       | inline (Float r)    = realStr r
       | inline (Bool b)     = if b then "true" else "false"
-      | inline (Datetime d) = d
+      | inline (Datetime d) = if isDatetime d then d else quoted d
       | inline (Array xs)   = "[" ^ String.concatWith ", " (List.map inline xs) ^ "]"
       | inline (Table kvs)  =
           if null kvs then "{}"

@@ -50,8 +50,9 @@ struct
   fun mkErr (p : pos) (exp : string list) (m : string option) : error =
       { pos = p, expected = exp, msg = m }
 
-  (* Merge two errors, keeping the one that reached further; union expected
-     sets when they are at the same position. *)
+  (* Merge two errors, keeping the one that reached further; join expected
+     sets when they are at the same position. This runs on every failed
+     alternative, so repeated labels are left for `runParser` to drop. *)
   fun mergeErr (e1 : error) (e2 : error) : error =
       let val o1 = #off (#pos e1) and o2 = #off (#pos e2)
       in if o1 > o2 then e1
@@ -153,8 +154,20 @@ struct
   fun option default p =
       p <|> return default
 
-  fun choice ps =
-      List.foldr (fn (p, acc) => p <|> acc) (fail "no alternative matched") ps
+  (* The generic message is only for an empty list: seeding a non-empty choice
+     with it would hide the alternatives' expected labels. *)
+  fun choice [] = fail "no alternative matched"
+    | choice [p] = p
+    | choice (p :: ps) = p <|> choice ps
+
+  (* Turn a success that consumed nothing into a non-consuming failure. The
+     repetition combinators below run each further iteration through this, so
+     an iteration that makes no progress ends the repetition (as in `many`)
+     instead of repeating forever at the same position. *)
+  fun progress p = fn s =>
+      (case p s of
+           Empty (OkR _) => Empty (ErrR (mkErr (posOf s) [] NONE))
+         | other => other)
 
   fun sepBy1 p sep =
       p >>= (fn x =>
@@ -172,16 +185,18 @@ struct
       in loop (n, []) end
 
   (* manyTill: accumulate `p` until `endp` matches; iterative loop. We try
-     `endp` first at each step; if it fails without consuming we require a `p`. *)
+     `endp` first at each step; if it fails without consuming we require a `p`.
+     A `p` that succeeds without consuming leaves `endp` to fail again at the
+     same place, so that is reported as `endp`'s failure. *)
   fun manyTill p endp = fn s =>
       let
         fun step (acc, st) =
             (case (endp st) of
                  Empty (OkR (_, st')) => Empty (OkR (List.rev acc, st'))
                | Consumed (OkR (_, st')) => Consumed (OkR (List.rev acc, st'))
-               | Empty (ErrR _) =>
+               | Empty (ErrR endErr) =>
                    (case p st of
-                        Empty (OkR (a, st')) => step (a :: acc, st')
+                        Empty (OkR _) => Empty (ErrR endErr)
                       | Consumed (OkR (a, st')) => stepC (a :: acc, st')
                       | Empty (ErrR e) => Empty (ErrR e)
                       | Consumed (ErrR e) => Consumed (ErrR e))
@@ -191,9 +206,9 @@ struct
             (case (endp st) of
                  Empty (OkR (_, st')) => Consumed (OkR (List.rev acc, st'))
                | Consumed (OkR (_, st')) => Consumed (OkR (List.rev acc, st'))
-               | Empty (ErrR _) =>
+               | Empty (ErrR endErr) =>
                    (case p st of
-                        Empty (OkR (a, st')) => stepC (a :: acc, st')
+                        Empty (OkR _) => Consumed (ErrR endErr)
                       | Consumed (OkR (a, st')) => stepC (a :: acc, st')
                       | Empty (ErrR e) => Consumed (ErrR e)
                       | Consumed (ErrR e) => Consumed (ErrR e))
@@ -220,10 +235,16 @@ struct
      `p`, a `sep` may follow; if it does, more items may follow (or not, if the
      sep was trailing). *)
   fun sepEndBy1 p sep =
-      p >>= (fn x =>
-        (sep >> (sepEndBy p sep >>= (fn xs => return (x :: xs))))
-        <|> return [x])
-  and sepEndBy p sep =
+      let
+        fun rest x =
+            (progress (sep >> optional p) >>= (fn next =>
+               case next of
+                   NONE => return [x]
+                 | SOME y => rest y >>= (fn xs => return (x :: xs))))
+            <|> return [x]
+      in p >>= rest end
+
+  fun sepEndBy p sep =
       sepEndBy1 p sep <|> return []
 
   fun between openp closep p =
@@ -231,16 +252,21 @@ struct
 
   fun chainl1 p opp =
       let
+        val opAndTerm = opp >>= (fn f => p >>= (fn y => return (f, y)))
         fun rest x =
-            (opp >>= (fn f => p >>= (fn y => rest (f (x, y)))))
+            (progress opAndTerm >>= (fn (f, y) => rest (f (x, y))))
             <|> return x
       in p >>= (fn x => rest x) end
 
   (* chainr1: right-recursive by nature; recursion depth bounded by input. *)
   fun chainr1 p opp =
-      p >>= (fn x =>
-        (opp >>= (fn f => chainr1 p opp >>= (fn y => return (f (x, y)))))
-        <|> return x)
+      let
+        val opAndTerm = opp >>= (fn f => p >>= (fn y => return (f, y)))
+        fun rest x =
+            (progress opAndTerm >>= (fn (f, y) =>
+               rest y >>= (fn z => return (f (x, z)))))
+            <|> return x
+      in p >>= rest end
 
   fun chainl p opp default = chainl1 p opp <|> return default
   fun chainr p opp default = chainr1 p opp <|> return default
@@ -254,12 +280,22 @@ struct
 
   (* ---- driver ---- *)
 
+  (* Keep the first occurrence of each expected label. *)
+  fun distinctLabels ({ pos, expected, msg } : error) : error =
+      { pos = pos, msg = msg,
+        expected =
+          List.rev
+            (List.foldl
+               (fn (x, acc) =>
+                  if List.exists (fn y => y = x) acc then acc else x :: acc)
+               [] expected) }
+
   fun runParser p s0 =
       (case p s0 of
            Empty (OkR (a, _)) => Ok a
          | Consumed (OkR (a, _)) => Ok a
-         | Empty (ErrR e) => Err e
-         | Consumed (ErrR e) => Err e)
+         | Empty (ErrR e) => Err (distinctLabels e)
+         | Consumed (ErrR e) => Err (distinctLabels e))
 
   fun errorToString (e : error) =
       let
