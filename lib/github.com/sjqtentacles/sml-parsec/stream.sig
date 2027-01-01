@@ -27,9 +27,15 @@ sig
   (* The current position of the stream's cursor. *)
   val pos : stream -> pos
 
-  (* Render an item for an error's "expected/unexpected" message. *)
+  (* Render an item for a message. The core does not call this itself (its
+     errors carry labels, not the item found); it is re-exported as
+     `showItem` by `ParsecFn` so grammars can write
+     `unexpected (showItem x)`. *)
   val showItem : item -> string
 
-  (* Render a position for a human-readable error location. *)
+  (* Render a position for a human-readable error location. `errorToString`
+     always prints "line L, column C"; this is re-exported as `showPos` by
+     `ParsecFn` for callers who want the stream's own wording (see
+     `errorMessage` in parsec.sig). *)
   val showPos : pos -> string
 end

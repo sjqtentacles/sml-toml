@@ -67,6 +67,8 @@ struct
   fun fail m = fn (s : state) =>
       Empty (ErrR (mkErr (posOf s) [] (SOME m)))
 
+  fun unexpected what = fail ("unexpected " ^ what)
+
   fun p >>= f = fn s =>
       (case p s of
            Empty (OkR (a, s')) => f a s'
@@ -128,6 +130,25 @@ struct
              else Empty (ErrR (mkErr (posOf s) [] NONE))
          | NONE => Empty (ErrR (mkErr (posOf s) ["more input"] NONE)))
 
+  fun satMap f = fn (s : state) =>
+      (case S.uncons s of
+           SOME (x, s') =>
+             (case f x of
+                  SOME v => Consumed (OkR (v, s'))
+                | NONE => Empty (ErrR (mkErr (posOf s) [] NONE)))
+         | NONE => Empty (ErrR (mkErr (posOf s) ["more input"] NONE)))
+
+  fun getPosition (s : state) = Empty (OkR (posOf s, s))
+  fun getInput (s : state) = Empty (OkR (s, s))
+
+  fun primitive f = fn (s : state) =>
+      (case f s of
+           SOME (v, s') =>
+             if #off (posOf s') <> #off (posOf s)
+             then Consumed (OkR (v, s'))
+             else Empty (OkR (v, s'))
+         | NONE => Empty (ErrR (mkErr (posOf s) [] NONE)))
+
   (* ---- many / repetition (iterative so deep inputs don't overflow) ---- *)
 
   fun many p = fn s =>
@@ -176,7 +197,8 @@ struct
   fun sepBy p sep =
       sepBy1 p sep <|> return []
 
-  (* count: exactly n; iterative to keep the stack flat for large n *)
+  (* count: exactly n. The bind chain nests one level per item, so the stack
+     depth grows with n. *)
   fun count n p =
       let
         fun loop (i, acc) =
@@ -273,6 +295,79 @@ struct
 
   fun delay thunk = fn s => (thunk ()) s
 
+  fun fix f = let fun self s = f self s in self end
+
+  (* ---- look-ahead, positions, small helpers ---- *)
+
+  fun lookAhead p = fn s =>
+      (case p s of
+           Empty (OkR (a, _)) => Empty (OkR (a, s))
+         | Consumed (OkR (a, _)) => Empty (OkR (a, s))
+         | failed => failed)
+
+  fun spanned p =
+      getPosition >>= (fn a =>
+        p >>= (fn x =>
+          getPosition >>= (fn b => return (x, a, b))))
+
+  fun void p = p >>= (fn _ => return ())
+
+  fun sequence [] = return []
+    | sequence (p :: ps) =
+        p >>= (fn x => sequence ps >>= (fn xs => return (x :: xs)))
+
+  fun map2 f p q = p >>= (fn a => q >>= (fn b => return (f (a, b))))
+
+  fun wrap consumedAny r = if consumedAny then Consumed r else Empty r
+
+  (* Same loop as `many`, folding instead of consing. *)
+  fun foldMany f z p = fn s =>
+      let
+        fun loop (acc, st, consumedAny) =
+            (case p st of
+                 Consumed (OkR (a, st')) => loop (f (a, acc), st', true)
+               | Consumed (ErrR e) => Consumed (ErrR e)
+               | Empty _ => wrap consumedAny (OkR (acc, st)))
+      in loop (z, s, false) end
+
+  fun many1Till p endp =
+      p >>= (fn x => manyTill p endp >>= (fn xs => return (x :: xs)))
+
+  (* Same shape as `manyTill`, including its no-progress rule. *)
+  fun skipManyTill p endp = fn s =>
+      let
+        fun step (st, consumedAny) =
+            (case endp st of
+                 Empty (ErrR endErr) =>
+                   (case p st of
+                        Empty (OkR _) => wrap consumedAny (ErrR endErr)
+                      | Consumed (OkR (_, st')) => step (st', true)
+                      | Empty (ErrR e) => wrap consumedAny (ErrR e)
+                      | Consumed (ErrR e) => Consumed (ErrR e))
+               | Empty r => wrap consumedAny r
+               | Consumed r => Consumed r)
+      in step (s, false) end
+
+  fun countRange (lo, hi) p = fn s =>
+      let
+        fun done (acc, st, consumedAny) =
+            wrap consumedAny (OkR (List.rev acc, st))
+        fun loop (i, acc, st, consumedAny) =
+            if i >= hi then done (acc, st, consumedAny)
+            else
+              (case p st of
+                   Consumed (OkR (a, st')) => loop (i + 1, a :: acc, st', true)
+                 | Consumed (ErrR e) => Consumed (ErrR e)
+                 | Empty (OkR (a, st')) =>
+                     if i < lo then loop (i + 1, a :: acc, st', consumedAny)
+                     else done (acc, st, consumedAny)
+                 | Empty (ErrR e) =>
+                     if i < lo then wrap consumedAny (ErrR e)
+                     else done (acc, st, consumedAny))
+      in
+        if hi < lo then Empty (OkR ([], s)) else loop (0, [], s, false)
+      end
+
   fun eof (s : state) =
       (case S.uncons s of
            NONE => Empty (OkR ((), s))
@@ -297,16 +392,56 @@ struct
          | Empty (ErrR e) => Err (distinctLabels e)
          | Consumed (ErrR e) => Err (distinctLabels e))
 
+  fun runParserRest p s0 =
+      (case p s0 of
+           Empty (OkR r) => Ok r
+         | Consumed (OkR r) => Ok r
+         | Empty (ErrR e) => Err (distinctLabels e)
+         | Consumed (ErrR e) => Err (distinctLabels e))
+
+  (* ---- errors as values ---- *)
+
+  fun region f p = fn s =>
+      (case p s of
+           Empty (ErrR e) => Empty (ErrR (f e))
+         | Consumed (ErrR e) => Consumed (ErrR (f e))
+         | ok => ok)
+
+  fun observing p = fn s =>
+      (case p s of
+           Empty (OkR (a, s')) => Empty (OkR (Ok a, s'))
+         | Consumed (OkR (a, s')) => Consumed (OkR (Ok a, s'))
+         | Empty (ErrR e) => Empty (OkR (Err (distinctLabels e), s))
+         | Consumed (ErrR e) => Empty (OkR (Err (distinctLabels e), s)))
+
+  fun withRecovery r p = fn s =>
+      let
+        fun recover (failed, e) =
+            (case r (distinctLabels e) s of
+                 Empty (ErrR _) => failed
+               | Consumed (ErrR _) => failed
+               | ok => ok)
+      in
+        case p s of
+            failed as Empty (ErrR e) => recover (failed, e)
+          | failed as Consumed (ErrR e) => recover (failed, e)
+          | ok => ok
+      end
+
+  val showPos = S.showPos
+  val showItem = S.showItem
+
+  fun errorMessage (e : error) =
+      case #msg e of
+          SOME m => m
+        | NONE =>
+            (case #expected e of
+                 [] => "unexpected input"
+               | xs => "expected " ^ String.concatWith " or " xs)
+
   fun errorToString (e : error) =
       let
         val { line, col, ... } = #pos e
         val loc = "line " ^ Int.toString line ^ ", column " ^ Int.toString col
-        val what =
-            case #msg e of
-                SOME m => m
-              | NONE =>
-                  (case #expected e of
-                       [] => "unexpected input"
-                     | xs => "expected " ^ String.concatWith " or " xs)
-      in "parse error at " ^ loc ^ ": " ^ what end
+      in "parse error at " ^ loc ^ ": " ^ errorMessage e end
 end

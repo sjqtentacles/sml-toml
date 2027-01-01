@@ -13,7 +13,10 @@
      - NonAssoc   -> at most one application (a op b, no chaining)
 
    Levels are processed highest-precedence-first, each wrapping the previous,
-   so the tightest-binding operators sit closest to the atoms. *)
+   so the tightest-binding operators sit closest to the atoms.
+
+   `buildExpressionParserStrict` (at the end of the file) is the second
+   builder; expr.sig describes how the two differ. *)
 
 functor ExprParserFn (P : PARSEC) :> EXPR_PARSER
   where type 'a parser = 'a P.parser =
@@ -89,4 +92,87 @@ struct
 
   fun buildExpressionParser table term =
       List.foldl (fn (level, operand) => buildLevel level operand) term table
+
+  (* ---- the strict builder (Text.Parsec.Expr's makeParser) ----
+
+     The structure of `strictLevel`, its helper names and the wording of the
+     ambiguity messages follow `makeParser` in Haskell's parsec package
+     ((c) Daan Leijen 1999-2001, (c) Paolo Martini 2007; BSD-style licence).
+
+     This core has no error hints, so an ambiguity cannot be reported the way
+     Parsec does it (a soft failure that wins later by being furthest). Here
+     the offending operator is consumed and the parse fails, which commits
+     the failure; the error is reported at the operator. *)
+
+  (* a parser that always fails, without a message, so it adds nothing to
+     the errors of the alternatives around it *)
+  fun never () = primitive (fn _ => NONE)
+
+  fun anyOf [] = never ()
+    | anyOf ps = choice ps
+
+  (* `p`, failing (without consuming) if it succeeded without consuming:
+     keeps the operator loops below from spinning in place *)
+  fun progress p =
+      getPosition >>= (fn a =>
+        p >>= (fn x =>
+          getPosition >>= (fn b =>
+            if #off a = #off b then never () else return x)))
+
+  fun strictLevel ops operand =
+      let
+        val (lefts, rights, nons, pres, posts) = partition ops
+        (* `partition` collects in reverse; restore table order *)
+        val lassocOp = anyOf (List.rev lefts)
+        val rassocOp = anyOf (List.rev rights)
+        val nassocOp = anyOf (List.rev nons)
+        val prefixOp = anyOf (List.rev pres)
+        val postfixOp = anyOf (List.rev posts)
+
+        (* read the operator, then fail pointing back at it *)
+        fun ambiguous name opp =
+            getPosition >>= (fn start =>
+              region (fn { pos = _, expected, msg } =>
+                         { pos = start, expected = expected, msg = msg })
+                     (opp >>= (fn _ =>
+                        fail ("ambiguous use of a " ^ name
+                              ^ " associative operator"))))
+        fun ambiguousLeft () = ambiguous "left" lassocOp
+        fun ambiguousRight () = ambiguous "right" rassocOp
+        fun ambiguousNon () = ambiguous "non" nassocOp
+
+        val termP =
+            many prefixOp >>= (fn pre =>
+              operand >>= (fn x =>
+                many postfixOp >>= (fn post =>
+                  return
+                    (List.foldl (fn (g, v) => g v)
+                                (List.foldr (fn (f, v) => f v) x pre)
+                                post))))
+
+        fun opAndTerm opp =
+            progress (opp >>= (fn f => termP >>= (fn y => return (f, y))))
+
+        fun rassocP x =
+            opAndTerm rassocOp >>= (fn (f, y) =>
+              rassocP1 y >>= (fn z => return (f (x, z))))
+        and rassocP1 x =
+            rassocP x <|> ambiguousLeft () <|> ambiguousNon () <|> return x
+
+        fun lassocP x =
+            opAndTerm lassocOp >>= (fn (f, y) => lassocP1 (f (x, y)))
+        and lassocP1 x =
+            lassocP x <|> ambiguousRight () <|> ambiguousNon () <|> return x
+
+        fun nassocP x =
+            opAndTerm nassocOp >>= (fn (f, y) =>
+              ambiguousRight () <|> ambiguousLeft () <|> ambiguousNon ()
+              <|> return (f (x, y)))
+      in
+        termP >>= (fn x =>
+          rassocP x <|> lassocP x <|> nassocP x <|> return x)
+      end
+
+  fun buildExpressionParserStrict table term =
+      List.foldl (fn (level, operand) => strictLevel level operand) term table
 end
