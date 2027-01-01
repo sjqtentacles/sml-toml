@@ -26,6 +26,10 @@ struct
   fun runParser p s =
       P.runParser p { src = s, pos = { line = 1, col = 1, off = 0 } }
 
+  fun runParserAt pos p s = P.runParser p (CharStream.fromStringAt pos s)
+
+  fun runParserRest p s = P.runParserRest p (CharStream.fromString s)
+
   (* ---- character primitives ---- *)
 
   val anyChar = anyItem
@@ -54,7 +58,84 @@ struct
         else (try (go 0)) <?> ("\"" ^ str ^ "\"")
       end
 
-  val spaces = many (sat Char.isSpace) >>= (fn _ => return ())
+  (* ---- scanning by index ----
+     These read the source string directly instead of going through `sat` one
+     character at a time. `runEnd` finds where the run of characters
+     satisfying `pred` stops; `CharStream.advance` then moves the cursor there
+     and brings line and column up to date. *)
+  fun runEnd pred ({ src, pos } : stream) =
+      let
+        val n = String.size src
+        fun go i = if i < n andalso pred (String.sub (src, i)) then go (i + 1)
+                   else i
+      in go (#off pos) end
+
+  fun takeWhile pred =
+      primitive (fn (s as { src, pos }) =>
+        let val off = #off pos
+            val len = runEnd pred s - off
+        in
+          (* `len = 0` first: on a hand-built stream `off` may lie past the
+             end of `src`, where even an empty substring is out of range *)
+          if len = 0 then SOME ("", s)
+          else SOME (String.substring (src, off, len), CharStream.advance len s)
+        end)
+
+  fun takeWhile1 pred =
+      primitive (fn (s as { src, pos }) =>
+        let val off = #off pos
+            val len = runEnd pred s - off
+        in if len = 0 then NONE
+           else SOME (String.substring (src, off, len), CharStream.advance len s)
+        end)
+
+  fun skipWhile pred =
+      primitive (fn (s as { pos, ... }) =>
+        SOME ((), CharStream.advance (runEnd pred s - #off pos) s))
+
+  val spaces = skipWhile Char.isSpace
+
+  val space    = sat Char.isSpace <?> "space"
+  val newline  = sat (fn c => c = #"\n") <?> "lf new-line"
+  val tab      = sat (fn c => c = #"\t") <?> "tab"
+  val upper    = sat Char.isUpper <?> "uppercase letter"
+  val lower    = sat Char.isLower <?> "lowercase letter"
+  val alphaNum = sat Char.isAlphaNum <?> "letter or digit"
+  val hexDigit = sat Char.isHexDigit <?> "hexadecimal digit"
+  val octDigit = sat (fn c => #"0" <= c andalso c <= #"7") <?> "octal digit"
+
+  (* True when `lit` occurs in `src` at index `i`, comparing with `same`. *)
+  fun occursAt same (lit, src, i) =
+      let
+        val n = String.size lit
+        fun go k = k >= n
+                   orelse (same (String.sub (lit, k), String.sub (src, i + k))
+                           andalso go (k + 1))
+      in i + n <= String.size src andalso go 0 end
+
+  val crlf =
+      primitive (fn (s as { src, pos }) =>
+        if occursAt (op =) ("\r\n", src, #off pos)
+        then SOME (#"\n", CharStream.advance 2 s)
+        else NONE)
+      <?> "crlf new-line"
+
+  val endOfLine = (newline <|> crlf) <?> "new-line"
+
+  fun stringCI lit =
+      let
+        val n = String.size lit
+        fun same (a, b) = Char.toLower a = Char.toLower b
+      in
+        if n = 0 then return lit
+        else
+          primitive (fn (s as { src, pos }) =>
+            if occursAt same (lit, src, #off pos)
+            then SOME (String.substring (src, #off pos, n),
+                       CharStream.advance n s)
+            else NONE)
+          <?> ("\"" ^ lit ^ "\"")
+      end
 
   fun lexeme p = p <* spaces
   (* Deprecated alias kept for backward compatibility. *)
@@ -64,18 +145,18 @@ struct
      is exact, so this never overflows and yields the same value under MLton and
      Poly/ML, whose default `int` types are fixed-width (32-bit and 63-bit here)
      -- preserving cross-compiler determinism. The `NONE` arm is unreachable
-     (`many1 digit` guarantees a non-empty digit run) but is handled totally so
+     (`takeWhile1` guarantees a non-empty digit run) but is handled totally so
      no unchecked `valOf` sits on the parse path. *)
   val integerInf =
       let
         val sign = (char #"~" >> return (~1 : IntInf.int))
                    <|> (char #"-" >> return (~1 : IntInf.int))
                    <|> return (1 : IntInf.int)
-        val digits = many1 digit
+        val digits = takeWhile1 Char.isDigit <?> "digit"
       in
         sign >>= (fn sgn =>
           digits >>= (fn ds =>
-            case IntInf.fromString (implode ds) of
+            case IntInf.fromString ds of
                 SOME n => return (sgn * n)
               | NONE => fail "invalid integer literal"))
       end
@@ -101,8 +182,8 @@ struct
 
   fun identifier isFirst isRest =
       lexeme (sat isFirst >>= (fn c =>
-              many (sat isRest) >>= (fn cs =>
-                return (implode (c :: cs)))))
+              takeWhile isRest >>= (fn cs =>
+                return (String.str c ^ cs))))
 
   (* A keyword: the literal word, not followed by an alphanumeric, plus
      trailing whitespace. `try` makes the whole thing non-consuming on failure
@@ -117,4 +198,36 @@ struct
 
   (* Full-input parse: skip leading whitespace, run p, require end of input. *)
   fun parse p s = runParser (spaces >> (p <* eof)) s
+
+  (* ---- error rendering ---- *)
+
+  fun errorPretty { file, source } (e : error) =
+      let
+        val { line, col, off } = #pos e
+        val n = String.size source
+        val at = if off < 0 then 0 else if off > n then n else off
+        (* the line containing `at`: [lineStart, lineEnd) without its newline *)
+        fun back i = if i > 0 andalso String.sub (source, i - 1) <> #"\n"
+                     then back (i - 1) else i
+        fun forth i = if i < n andalso String.sub (source, i) <> #"\n"
+                      then forth (i + 1) else i
+        val lineStart = back at
+        val lineEnd0 = forth at
+        (* drop the "\r" of a CRLF line ending *)
+        val lineEnd = if lineEnd0 > lineStart
+                         andalso String.sub (source, lineEnd0 - 1) = #"\r"
+                      then lineEnd0 - 1 else lineEnd0
+        val text = String.substring (source, lineStart, lineEnd - lineStart)
+        val pad = String.map (fn c => if c = #"\t" then c else #" ")
+                             (String.substring (source, lineStart, at - lineStart))
+        val num = Int.toString line
+        val gutter = String.map (fn _ => #" ") num
+        val header =
+            (case file of SOME f => f ^ ":" | NONE => "")
+            ^ num ^ ":" ^ Int.toString col ^ ": " ^ errorMessage e
+      in
+        header ^ "\n"
+        ^ "  " ^ num ^ " | " ^ text ^ "\n"
+        ^ "  " ^ gutter ^ " | " ^ pad ^ "^"
+      end
 end

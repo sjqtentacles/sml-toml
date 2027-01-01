@@ -9,7 +9,18 @@
    `line` stays 1 (a token vector has no inherent line structure; a real lexer
    can attach source spans to the tokens themselves if needed). *)
 
-functor ListStream (type t val show : t -> string) :> STREAM
+signature LIST_STREAM =
+sig
+  include STREAM
+
+  (* A cursor at the start of a list of items (index 0). *)
+  val fromList : item list -> stream
+
+  (* The items that have not been read yet. *)
+  val remaining : stream -> item list
+end
+
+functor ListStream (type t val show : t -> string) :> LIST_STREAM
   where type item = t
   and   type stream = { toks : t list, idx : int } =
 struct
@@ -18,6 +29,8 @@ struct
   type stream = { toks : t list, idx : int }
 
   fun fromList ts : stream = { toks = ts, idx = 0 }
+
+  fun remaining ({ toks, ... } : stream) = toks
 
   fun uncons ({ toks, idx } : stream) =
       (case toks of

@@ -14,5 +14,7 @@ in
   expr.sig
   exprfn.sml
   charexpr.sml
+  tokenparser.sig
+  tokenparserfn.sml
   tokenstream.sml
 end
